@@ -66,3 +66,12 @@ def test_wrong_type_errors(tmp_path, content, key):
     path = write_config(tmp_path, content)
     with pytest.raises(ValueError, match=key):
         load_config(path)
+
+
+def test_format_key_accepted_and_lowercased(tmp_path):
+    assert load_config(write_config(tmp_path, 'format = "JSON"\n'))['format'] == 'json'
+
+
+def test_format_key_rejects_unknown_value(tmp_path):
+    with pytest.raises(ValueError, match="must be one of: csv, json"):
+        load_config(write_config(tmp_path, 'format = "xml"\n'))

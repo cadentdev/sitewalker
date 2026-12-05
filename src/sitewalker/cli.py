@@ -9,8 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 import requests
+from sitewalker import __version__
 from sitewalker.crawler import WebsiteCrawler
-from sitewalker.config import load_config, default_config_path
+from sitewalker.config import load_config, default_config_path, OUTPUT_FORMATS
 
 
 # Filename components: keep letters, digits, dot, dash; everything else -> "_"
@@ -31,8 +32,12 @@ def sanitize_filename_component(value: str) -> str:
 
 
 def resolve_output_paths(output_dir: str | None, output_filename: str | None,
-                         domain: str, timestamp: str) -> tuple[Path, Path]:
-    """Return (results_csv, external_links_csv) paths.
+                         domain: str, timestamp: str,
+                         ext: str = 'csv') -> tuple[Path, Path]:
+    """Return (results, external_links) paths with the given extension.
+
+    A trailing .csv or .json on --output-filename is dropped and replaced
+    by ext, so the extension always matches --format.
 
     Precedence: --output-filename > --output-dir > current directory.
     --output-filename must be a bare filename; the directory always comes
@@ -54,13 +59,17 @@ def resolve_output_paths(output_dir: str | None, output_filename: str | None,
                 f"--output-filename must be a bare filename, not a path: {output_filename!r} "
                 f"(use --output-dir to choose the directory)"
             )
-        stem = output_filename[:-4] if output_filename.lower().endswith('.csv') else output_filename
+        stem = output_filename
+        for suffix in ('.csv', '.json'):
+            if stem.lower().endswith(suffix):
+                stem = stem[:-len(suffix)]
+                break
         if not stem:
             raise ValueError("--output-filename must not be empty")
     else:
         stem = f"{sanitize_filename_component(domain)}_{timestamp}"
 
-    return base_dir / f"{stem}.csv", base_dir / f"{stem}_external_links.csv"
+    return base_dir / f"{stem}.{ext}", base_dir / f"{stem}_external_links.{ext}"
 
 
 def print_broken_summary(crawler) -> None:
@@ -106,6 +115,12 @@ def main():
     parser.add_argument(
         "target",
         help="Domain or URL to crawl (e.g., example.com or http://example.com)"
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show the sitewalker version and exit"
     )
     parser.add_argument(
         "-v", "--verbose",
@@ -169,15 +184,23 @@ def main():
 
     output = parser.add_argument_group("output")
     output.add_argument(
+        "--format",
+        choices=OUTPUT_FORMATS,
+        default=None,
+        help="Output format (default: csv). json writes one file with crawl "
+             "metadata, pages, and external links (with -e)"
+    )
+    output.add_argument(
         "--output-dir",
         metavar="DIR",
-        help="Directory to write CSV files to (created if missing; default: current directory)"
+        help="Directory to write output files to (created if missing; default: current directory)"
     )
     output.add_argument(
         "--output-filename",
         metavar="NAME",
         help="Base name for output files instead of {domain}_{timestamp}; "
-             "external links go to NAME_external_links.csv"
+             "external links go to NAME_external_links.csv. "
+             "With --format json, '-' writes to stdout"
     )
     output.add_argument(
         "--broken-only",
@@ -230,6 +253,7 @@ def main():
         # Precedence: CLI flags > config file > built-in defaults
         config = {} if args.no_config else load_config(args.config)
         output_dir = args.output_dir if args.output_dir is not None else config.get('output_dir')
+        output_format = args.format or config.get('format', 'csv')
 
         target = args.target
         parsed = urlparse(target)
@@ -250,10 +274,18 @@ def main():
 
         parsed = urlparse(target)
         timestamp = datetime.now().strftime("%Y-%m-%dT%H%M")
+        to_stdout = args.output_filename == '-'
+        if to_stdout and output_format != 'json':
+            raise ValueError("--output-filename - (stdout) requires --format json")
+        if to_stdout and args.broken_only:
+            raise ValueError("--broken-only cannot be combined with JSON on stdout")
         # Resolve (and validate) output paths before crawling, so a bad
         # --output-dir fails fast instead of after a long crawl.
-        output_file, external_links_file = resolve_output_paths(
-            output_dir, args.output_filename, parsed.netloc, timestamp)
+        output_file = external_links_file = None
+        if not to_stdout:
+            output_file, external_links_file = resolve_output_paths(
+                output_dir, args.output_filename, parsed.netloc, timestamp,
+                ext=output_format)
 
         crawler = WebsiteCrawler(target, timeout=args.timeout, delay=args.delay,
                                   allow_private=args.allow_private,
@@ -272,14 +304,21 @@ def main():
             include_assets=args.assets
         )
 
-        # Always save internal pages CSV
-        crawler.save_results(str(output_file))
-        logging.info(f"Crawling complete! Results saved to {output_file}")
+        if to_stdout:
+            crawler.write_json(sys.stdout)
+        elif output_format == 'json':
+            # One file: pages plus external links (when -e) in the envelope
+            crawler.save_json_results(str(output_file))
+            logging.info(f"Crawling complete! Results saved to {output_file}")
+        else:
+            # Always save internal pages CSV
+            crawler.save_results(str(output_file))
+            logging.info(f"Crawling complete! Results saved to {output_file}")
 
-        # Additionally save external links CSV when -e is set
-        if args.external_links:
-            crawler.save_external_links_results(str(external_links_file))
-            logging.info(f"External links saved to {external_links_file}")
+            # Additionally save external links CSV when -e is set
+            if args.external_links:
+                crawler.save_external_links_results(str(external_links_file))
+                logging.info(f"External links saved to {external_links_file}")
 
         logging.info(f"Total pages crawled: {len(crawler.visited_urls)}")
 
