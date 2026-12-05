@@ -1,6 +1,6 @@
 # Release Notes
 
-## Unreleased
+## v0.5.0 (2026-12-05)
 
 ### Features
 
@@ -19,7 +19,9 @@
 
 ### Quality
 
+- 160 tests, 98% coverage, bandit clean
 - Tests use a fake DNS resolver, so the suite no longer needs network access.
+- Closes the three hardening items from the v0.4.0 security review (#32, #33, #34)
 
 ## v0.4.0 (2026-08-31)
 
