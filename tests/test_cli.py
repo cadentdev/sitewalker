@@ -399,3 +399,85 @@ def test_bad_config_exits_before_crawl(tmp_path, capsys, reset_logging):
     assert exc_info.value.code == 1
     mock_crawler.crawl.assert_not_called()
     assert "Unknown config key" in capsys.readouterr().err
+
+
+# --- --version (#41) ---
+
+def test_version_flag(capsys):
+    from sitewalker import __version__
+    with patch.object(sys, 'argv', ['sitewalker', '--version']):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"sitewalker {__version__}"
+
+
+def test_version_short_flag_needs_no_target(capsys):
+    with patch.object(sys, 'argv', ['sitewalker', '-V']):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.startswith("sitewalker ")
+
+
+# --- --format json (#39) ---
+
+def test_resolve_output_paths_json_extension(tmp_path):
+    results, external = resolve_output_paths(str(tmp_path), "audit.csv", "example.com",
+                                             "T", ext="json")
+    assert results == tmp_path / "audit.json"
+    assert external == tmp_path / "audit_external_links.json"
+
+
+def test_resolve_output_paths_strips_json_suffix(tmp_path):
+    results, _ = resolve_output_paths(str(tmp_path), "audit.JSON", "example.com", "T")
+    assert results == tmp_path / "audit.csv"
+
+
+def test_main_format_json_writes_json_file(tmp_path):
+    crawler, _ = _run_main(['example.com', '-e', '--format', 'json',
+                            '--output-dir', str(tmp_path), '--output-filename', 'audit'])
+    crawler.save_json_results.assert_called_once_with(str(tmp_path / "audit.json"))
+    crawler.save_results.assert_not_called()
+    crawler.save_external_links_results.assert_not_called()
+
+
+def test_main_format_from_config(tmp_path):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('format = "json"\n')
+    crawler, _ = _run_main(['example.com', '--config', str(cfg),
+                            '--output-dir', str(tmp_path)])
+    assert crawler.save_json_results.call_args.args[0].endswith('.json')
+
+
+def test_cli_format_beats_config(tmp_path):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('format = "json"\n')
+    crawler, _ = _run_main(['example.com', '--config', str(cfg), '--format', 'csv',
+                            '--output-dir', str(tmp_path)])
+    crawler.save_results.assert_called_once()
+    crawler.save_json_results.assert_not_called()
+
+
+def test_main_json_to_stdout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    crawler, _ = _run_main(['example.com', '--format', 'json', '--output-filename', '-'])
+    crawler.write_json.assert_called_once_with(sys.stdout)
+    crawler.save_json_results.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("argv, message", [
+    (['--output-filename', '-'], "requires --format json"),
+    (['--format', 'json', '--output-filename', '-', '--broken-only'], "cannot be combined"),
+])
+def test_stdout_misuse_exits_before_crawl(argv, message, capsys, reset_logging):
+    mock_crawler = MagicMock()
+    with patch('sitewalker.cli.requests.head'):
+        with patch('sitewalker.cli.WebsiteCrawler', return_value=mock_crawler):
+            with patch.object(sys, 'argv', ['sitewalker', 'example.com'] + argv):
+                with pytest.raises(SystemExit) as exc_info:
+                    main()
+    assert exc_info.value.code == 1
+    mock_crawler.crawl.assert_not_called()
+    assert message in capsys.readouterr().err

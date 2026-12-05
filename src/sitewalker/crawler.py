@@ -2,6 +2,7 @@
 
 import csv
 import ipaddress
+import json
 import re
 import socket
 from collections import deque
@@ -10,7 +11,8 @@ import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
-from typing import Set, List, Tuple
+from datetime import datetime, timezone
+from typing import Set, List, Tuple, TextIO
 import time
 import logging
 
@@ -42,6 +44,11 @@ class PageResult:
 
     def as_row(self) -> tuple:
         return (self.url, self.title, self.status, self.found_on, self.kind)
+
+    def as_dict(self) -> dict:
+        """JSON form: absent values are null rather than "" (#39)."""
+        return {'url': self.url, 'title': self.title, 'status': self.status,
+                'found_on': self.found_on or None, 'kind': self.kind}
 
 # List of file extensions that are considered web pages
 PAGE_EXTENSIONS = {
@@ -133,6 +140,8 @@ class WebsiteCrawler:
         self.depth_limited_urls: dict[str, tuple[str, str]] = {}
         self.pages_only: bool = False
         self.include_assets: bool = False
+        self.collect_external: bool = False
+        self.crawl_options: dict = {}
         # Extensions treated as pages by -p; None means the built-in set
         self.page_extensions: Set[str] = (
             PAGE_EXTENSIONS if page_extensions is None else set(page_extensions))
@@ -300,6 +309,15 @@ class WebsiteCrawler:
         """
         self.pages_only = pages_only
         self.include_assets = include_assets
+        self.collect_external = collect_external
+        # Recorded for the JSON output envelope (#39)
+        self.crawl_options = {
+            'recursive': recursive, 'pages_only': pages_only,
+            'include_assets': include_assets,
+            'collect_external': collect_external,
+            'check_external': check_external, 'max_pages': max_pages,
+            'max_depth': max_depth, 'max_external_links': max_external_links,
+        }
         self.max_pages = max_pages
         self.max_depth = max_depth
         self.max_external_links = max_external_links
@@ -589,3 +607,45 @@ class WebsiteCrawler:
                 for url in sorted(self.external_links):
                     writer.writerow([self._sanitize_csv_value(url)])
         logger.info(f"External links saved to {filename}")
+
+    def to_json_dict(self) -> dict:
+        """Return the crawl as a JSON-ready envelope (#39).
+
+        Carries the same rows as the CSV, plus crawl metadata. External
+        links are included when they were collected (-e); their status is
+        null unless they were checked.
+        """
+        doc = {
+            'sitewalker_version': self._pkg_version,
+            'target': self.base_url,
+            'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'options': self.crawl_options,
+            'counts': {'results': len(self.results),
+                       'visited': len(self.visited_urls)},
+            'pages': [r.as_dict() for r in self.results],
+        }
+        if self.collect_external:
+            if self.external_links_checked:
+                links = [{'url': u, 'status': s}
+                         for u, s in sorted(self.external_links_checked)]
+            else:
+                links = [{'url': u, 'status': None}
+                         for u in sorted(self.external_links)]
+            doc['external_links'] = links
+            doc['counts']['external_links'] = len(links)
+        return doc
+
+    def write_json(self, stream: TextIO) -> None:
+        """Write the JSON envelope to an open text stream.
+
+        No CSV-injection sanitizing here: json.dumps escapes everything
+        that needs escaping, and URLs are already control-char free (#34).
+        """
+        json.dump(self.to_json_dict(), stream, indent=2, ensure_ascii=False)
+        stream.write('\n')
+
+    def save_json_results(self, output_file: str) -> None:
+        """Save the JSON envelope to a file."""
+        with open(output_file, 'w', encoding='utf-8') as f:
+            self.write_json(f)
+        logger.info(f"Results saved to {output_file}")

@@ -1531,3 +1531,76 @@ def test_asset_error_row_uses_clean_url():
     crawler._record_asset("https://example.com/dead.gif?v=2#x", "https://example.com")
     assert crawler.results == [PageResult(
         "https://example.com/dead.gif", "Error", 0, "https://example.com", "asset")]
+
+
+# --- JSON output (#39) ---
+
+import io
+import json as jsonlib
+
+
+def _json_crawl(collect_external=False, check_external=False):
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True, domain_delay=0)
+    responses.add(responses.GET, "https://example.com",
+                  body='<title>Café \x1b ☕</title><a href="/a">a</a>'
+                       '<a href="https://ext.com/x">x</a>', status=200)
+    responses.add(responses.HEAD, "https://ext.com/x", status=404)
+    crawler.crawl(recursive=True, max_depth=0, collect_external=collect_external,
+                  check_external=check_external)
+    buf = io.StringIO()
+    crawler.write_json(buf)
+    return crawler, jsonlib.loads(buf.getvalue())
+
+
+@responses.activate
+def test_json_envelope_and_rows():
+    crawler, doc = _json_crawl()
+    assert doc['target'] == "https://example.com"
+    assert doc['options']['recursive'] is True
+    assert doc['options']['max_depth'] == 0
+    assert 'generated_at' in doc and 'sitewalker_version' in doc
+    assert 'external_links' not in doc
+    assert doc['counts'] == {'results': 2, 'visited': 1}
+    start, skipped = doc['pages']
+    # Start URL: found_on is null, not ""
+    assert start == {'url': "https://example.com", 'title': "Café \x1b ☕",
+                     'status': 200, 'found_on': None, 'kind': 'page'}
+    # Never-fetched row: status is null, not ""
+    assert skipped == {'url': "https://example.com/a", 'title': "skipped: max_depth",
+                       'status': None, 'found_on': "https://example.com", 'kind': 'page'}
+    # Same rows as the CSV
+    assert [p['url'] for p in doc['pages']] == [r.url for r in crawler.results]
+
+
+@responses.activate
+def test_json_escapes_control_chars_and_skips_csv_sanitizing():
+    crawler = WebsiteCrawler("example.com")
+    crawler.results = [PageResult("https://example.com", "=SUM(A1)\x1b", 200)]
+    buf = io.StringIO()
+    crawler.write_json(buf)
+    assert "\\u001b" in buf.getvalue()          # escaped, never raw
+    assert "\x1b" not in buf.getvalue()
+    assert jsonlib.loads(buf.getvalue())['pages'][0]['title'] == "=SUM(A1)\x1b"
+
+
+@responses.activate
+def test_json_external_links_unchecked_have_null_status():
+    _, doc = _json_crawl(collect_external=True)
+    assert doc['external_links'] == [{'url': "https://ext.com/x", 'status': None}]
+    assert doc['counts']['external_links'] == 1
+
+
+@responses.activate
+def test_json_external_links_checked_have_status():
+    _, doc = _json_crawl(collect_external=True, check_external=True)
+    assert doc['external_links'] == [{'url': "https://ext.com/x", 'status': 404}]
+
+
+def test_save_json_results(tmp_path):
+    crawler = WebsiteCrawler("example.com")
+    crawler.results = [PageResult("https://example.com/ü", "Ünïcode", 200)]
+    out = tmp_path / "r.json"
+    crawler.save_json_results(str(out))
+    text = out.read_text(encoding='utf-8')
+    assert "Ünïcode" in text and text.endswith("\n")
+    assert jsonlib.loads(text)['pages'][0]['url'] == "https://example.com/ü"

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Features
+
+- **JSON output** — `--format json` (or `format = "json"` in the config file) writes one JSON file with crawl metadata (version, target, timestamp, options, counts), the same page rows as the CSV, and external links when `-e` is used. Absent values are `null` instead of empty: status for never-fetched rows, `found_on` for the start URL. `--output-filename -` writes it to stdout for piping into `jq`. (#39)
+- **`-V`/`--version` flag** — Prints the installed sitewalker version. (#41)
+
 ### Security
 
 - **Look-alike hosts are no longer treated as internal** — The internal-link check now compares the bare hostname, anchored: the target and its subdomains are internal, while `example.com.evil.net` and `example.com@evil.net` are external. Previously a substring match let such hosts be crawled as part of the site. (#32)

@@ -16,7 +16,11 @@ logger = logging.getLogger(__name__)
 VALID_KEYS = {
     'output_dir': str,
     'page_extensions': list,
+    'format': str,
 }
+
+# Allowed values for the 'format' key / --format flag (#39)
+OUTPUT_FORMATS = ('csv', 'json')
 
 
 def default_config_path() -> Path:
@@ -63,6 +67,13 @@ def load_config(path: str | None = None) -> dict:
                 f"Config key 'page_extensions' in {config_path} must be a list of strings")
         # Normalize: lowercase, no leading dot ("HTML", ".htm" -> "html", "htm")
         data['page_extensions'] = {e.lower().lstrip('.') for e in data['page_extensions']}
+
+    if 'format' in data:
+        data['format'] = data['format'].lower()
+        if data['format'] not in OUTPUT_FORMATS:
+            raise ValueError(
+                f"Config key 'format' in {config_path} must be one of: "
+                f"{', '.join(OUTPUT_FORMATS)}")
 
     logger.info(f"Loaded config from {config_path}")
     return data
