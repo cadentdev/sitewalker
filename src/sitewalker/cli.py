@@ -238,7 +238,7 @@ def main():
         if parsed.scheme not in ('http', 'https'):
             probe_url = f"https://{target}"
             try:
-                requests.head(probe_url, timeout=5, allow_redirects=True)
+                requests.head(probe_url, timeout=5, allow_redirects=False)
                 target = probe_url
             except requests.ConnectionError:
                 logging.error(

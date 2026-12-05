@@ -117,7 +117,8 @@ When using `-e`, external links are additionally saved to `{domain}_{timestamp}_
 
 ## Security
 
-- **SSRF protection**: Domains that resolve to private/reserved IP addresses are blocked by default. Use `--allow-private` to override for legitimate internal use.
+- **SSRF protection**: Domains that resolve to private/reserved IP addresses are blocked by default. The check runs on every request and on every redirect hop (pages, assets, robots.txt and external link checks), so a redirect to a loopback, private or cloud-metadata address is refused rather than followed. Use `--allow-private` to override for legitimate internal use.
+- **Internal links**: A URL is internal only if its host is the target domain or a subdomain of it. Look-alike hosts such as `example.com.evil.net` are treated as external.
 - **robots.txt**: Respected by default. Use `--ignore-robots` to override.
 - **CSV injection**: Output values are sanitized to prevent spreadsheet formula injection.
 - **Crawl limits**: Recursive crawls are bounded by `--max-pages` and `--max-depth` to prevent resource exhaustion.

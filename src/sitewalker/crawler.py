@@ -2,6 +2,7 @@
 
 import csv
 import ipaddress
+import re
 import socket
 from collections import deque
 from dataclasses import dataclass
@@ -17,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 # Page titles longer than this are truncated in results (#9)
 MAX_TITLE_LENGTH = 256
+
+# C0 control characters and DEL. urlparse strips only \t\r\n, so raw ESC
+# and friends in an href would otherwise reach stdout, logs and CSV (#34).
+CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def strip_control_chars(value: str) -> str:
+    """Remove C0 control characters and DEL from a string."""
+    return CONTROL_CHARS_RE.sub('', value)
 
 
 @dataclass
@@ -63,6 +73,9 @@ class SSRFProtectionError(Exception):
     """Raised when a domain resolves to a private/reserved IP address."""
     pass
 
+# Redirect statuses followed manually by WebsiteCrawler._fetch (#33)
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+
 
 def validate_domain_ssrf(domain: str) -> None:
     """Check that a domain does not resolve to a private or reserved IP.
@@ -86,6 +99,8 @@ class WebsiteCrawler:
     from sitewalker import __version__ as _pkg_version
     # Cap on discovered URLs (queued set) as a multiple of max_pages (#8)
     QUEUE_MULTIPLIER = 5
+    # Maximum redirect hops followed for a single request (#33)
+    MAX_REDIRECTS = 10
     USER_AGENT = f'Mozilla/5.0 (compatible; sitewalker/{_pkg_version}; +https://github.com/cadentdev/sitewalker)'
 
     def __init__(self, target: str, timeout: int = 30, delay: float = 1.0,
@@ -101,9 +116,12 @@ class WebsiteCrawler:
             # Bare domain — assume HTTPS
             self.domain = target
             self.base_url = f"https://{target}"
+        # Bare host (no port/userinfo), used for internal-link matching (#32)
+        self.hostname = urlparse(self.base_url).hostname or self.domain
 
+        self.allow_private = allow_private
         if not allow_private:
-            validate_domain_ssrf(self.domain)
+            validate_domain_ssrf(self.hostname)
 
         # Normalize the base URL
         self.base_url, _ = self.process_url(self.base_url)
@@ -133,6 +151,7 @@ class WebsiteCrawler:
         Returns: (cleaned_url, is_internal)
         Raises: URLProcessingError if URL is invalid
         """
+        url = strip_control_chars(url) if url else url
         if not url:
             raise URLProcessingError("Empty URL")
 
@@ -149,7 +168,12 @@ class WebsiteCrawler:
                 path = path.rstrip('/')
 
             clean_url = f"{parsed_url.scheme}://{parsed_url.netloc}{path}"
-            is_internal = self.domain in parsed_url.netloc
+            # Anchored match on the bare hostname: the site and its
+            # subdomains are internal, look-alikes such as
+            # example.com.evil.net or example.com@evil.net are not (#32).
+            host = parsed_url.hostname or ''
+            is_internal = (host == self.hostname
+                           or host.endswith('.' + self.hostname))
 
             if parsed_url.scheme not in ('http', 'https'):
                 raise URLProcessingError("Unsupported protocol")
@@ -186,13 +210,49 @@ class WebsiteCrawler:
             logger.debug(f"Error checking if URL is page: {str(e)}")
             return False
 
+    def _check_ssrf(self, url: str) -> None:
+        """Refuse a request to a host resolving to a private/reserved IP.
+
+        No-op when allow_private is set.
+        """
+        if self.allow_private:
+            return
+        host = urlparse(url).hostname
+        if not host:
+            raise URLProcessingError(f"No host in URL: {url}")
+        validate_domain_ssrf(host)
+
+    def _fetch(self, method: str, url: str, timeout: float,
+               **kwargs) -> requests.Response:
+        """Send a request, following redirects manually.
+
+        Every hop, the first included, passes the SSRF check before it is
+        requested, so a 3xx to a loopback, private, or cloud-metadata
+        address is refused rather than followed (#33). Raises
+        requests.TooManyRedirects after MAX_REDIRECTS hops.
+        """
+        for _ in range(self.MAX_REDIRECTS + 1):
+            self._check_ssrf(url)
+            resp = self.session.request(method, url, timeout=timeout,
+                                        allow_redirects=False, **kwargs)
+            location = resp.headers.get('Location')
+            if resp.status_code not in REDIRECT_STATUSES or not location:
+                return resp
+            resp.close()
+            url = urljoin(url, location)
+            if resp.status_code == 303 and method != 'HEAD':
+                method = 'GET'
+            logger.debug(f"Following redirect to {url}")
+        raise requests.TooManyRedirects(
+            f"Exceeded {self.MAX_REDIRECTS} redirects")
+
     def _load_robots_txt(self) -> None:
         """Fetch and parse robots.txt for the target domain."""
         if self.ignore_robots:
             return
         robots_url = f"{self.base_url}/robots.txt"
         try:
-            resp = self.session.get(robots_url, timeout=self.timeout)
+            resp = self._fetch('GET', robots_url, self.timeout)
             if resp.status_code == 200:
                 rp = RobotFileParser()
                 rp.set_url(robots_url)
@@ -334,26 +394,31 @@ class WebsiteCrawler:
         Uses HEAD (with a GET fallback on 405, body not downloaded) so a
         4 MB image costs a header exchange, not a transfer.
         """
+        # Validate outside the try, so an Error row always means the fetch
+        # failed, never that the URL was bad and never requested (#34).
         try:
             clean_url, is_internal = self.process_url(url)
-            if not is_internal or clean_url in self.visited_urls:
-                return
-            if not self._is_allowed_by_robots(clean_url):
-                logger.debug(f"Blocked by robots.txt: {clean_url}")
-                return
-            self.visited_urls.add(clean_url)
-            logger.debug(f"Recording asset {clean_url}")
-            resp = self.session.head(clean_url, timeout=self.timeout,
-                                     allow_redirects=True)
+        except URLProcessingError as e:
+            logger.debug(f"Skipping invalid asset URL {url}: {e}")
+            return
+        if not is_internal or clean_url in self.visited_urls:
+            return
+        if not self._is_allowed_by_robots(clean_url):
+            logger.debug(f"Blocked by robots.txt: {clean_url}")
+            return
+        self.visited_urls.add(clean_url)
+        logger.debug(f"Recording asset {clean_url}")
+        try:
+            resp = self._fetch('HEAD', clean_url, self.timeout)
             status = resp.status_code
             if status == 405:
-                resp = self.session.get(clean_url, timeout=self.timeout, stream=True)
+                resp = self._fetch('GET', clean_url, self.timeout, stream=True)
                 status = resp.status_code
                 resp.close()
             self.results.append(PageResult(clean_url, "", status, found_on, "asset"))
         except Exception as e:
-            logger.error(f"Error fetching asset {url}: {str(e)}")
-            self.results.append(PageResult(url, "Error", 0, found_on, "asset"))
+            logger.error(f"Error fetching asset {clean_url}: {str(e)}")
+            self.results.append(PageResult(clean_url, "Error", 0, found_on, "asset"))
         if self.delay > 0:
             time.sleep(self.delay)
 
@@ -382,7 +447,7 @@ class WebsiteCrawler:
             self.visited_urls.add(clean_url)
             logger.debug(f"Crawling {clean_url}")
 
-            response = self.session.get(clean_url, timeout=self.timeout)
+            response = self._fetch('GET', clean_url, self.timeout)
             response.raise_for_status()
             soup = BeautifulSoup(response.text, 'html.parser')
 
@@ -470,11 +535,11 @@ class WebsiteCrawler:
                     logger.debug(f"Rate limiting {domain}: waiting {wait:.1f}s")
                     time.sleep(wait)
             try:
-                resp = self.session.head(url, timeout=10, allow_redirects=True)
+                resp = self._fetch('HEAD', url, 10)
                 status = resp.status_code
                 # Some servers reject HEAD — retry with GET
                 if status == 405:
-                    resp = self.session.get(url, timeout=10, allow_redirects=True)
+                    resp = self._fetch('GET', url, 10)
                     status = resp.status_code
                 logger.debug(f"External {url}: {status}")
             except Exception as e:

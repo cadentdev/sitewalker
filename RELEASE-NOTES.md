@@ -1,5 +1,21 @@
 # Release Notes
 
+## Unreleased
+
+### Security
+
+- **Look-alike hosts are no longer treated as internal** — The internal-link check now compares the bare hostname, anchored: the target and its subdomains are internal, while `example.com.evil.net` and `example.com@evil.net` are external. Previously a substring match let such hosts be crawled as part of the site. (#32)
+- **SSRF check on every redirect hop** — Redirects are now followed manually (up to 10 hops) and every hop, the first included, must pass the private/reserved-IP check. A crawled page redirecting to `127.0.0.1` or `169.254.169.254` is recorded as an error instead of being fetched. Applies to page fetches, asset HEAD/GET, robots.txt, and external link checks; `--allow-private` still overrides. (#33)
+
+### Fixes
+
+- **Control characters stripped from URLs** — Raw C0 control bytes (e.g. ESC) in a crawled `href` are removed before the URL reaches stdout, logs, or the CSV. (#34)
+- **Asset error rows mean fetch errors** — An invalid asset URL is skipped rather than recorded as an `Error` row for a URL that was never requested. (#34)
+
+### Quality
+
+- Tests use a fake DNS resolver, so the suite no longer needs network access.
+
 ## v0.4.0 (2026-08-31)
 
 ### Features
