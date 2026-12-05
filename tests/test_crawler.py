@@ -1351,3 +1351,140 @@ def test_default_page_extensions_unchanged():
     crawler = WebsiteCrawler("example.com")
     assert crawler.is_page("https://example.com/index.html")
     assert not crawler.is_page("https://example.com/logo.gif")
+
+
+# --- #32: anchored internal-domain check ---
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://example.com/page", True),
+    ("https://blog.example.com/page", True),          # subdomains stay internal
+    ("https://example.com:8443/page", True),          # explicit port
+    ("https://EXAMPLE.com/page", True),               # hostnames are case-insensitive
+    ("https://example.com.evil.net/page", False),     # look-alike suffix
+    ("https://notexample.com/page", False),           # look-alike prefix
+    ("https://example.com@evil.net/page", False),     # userinfo trick
+    ("https://user:pw@example.com/page", True),
+])
+def test_internal_domain_check_is_anchored(url, expected):
+    crawler = WebsiteCrawler("example.com")
+    _, is_internal = crawler.process_url(url)
+    assert is_internal is expected
+
+
+def test_internal_check_ignores_port_on_target():
+    crawler = WebsiteCrawler("https://example.com:8443", allow_private=True)
+    assert crawler.hostname == "example.com"
+    assert crawler.process_url("https://example.com/a")[1] is True
+    assert crawler.process_url("https://example.com.evil.net/a")[1] is False
+
+
+@responses.activate
+def test_look_alike_host_is_not_crawled():
+    crawler = WebsiteCrawler("example.com", delay=0)
+    responses.add(responses.GET, "https://example.com",
+                  body='<a href="https://example.com.evil.net/x">x</a>', status=200)
+    crawler.crawl(recursive=True, collect_external=True)
+    assert [r.url for r in crawler.results] == ["https://example.com"]
+    assert "https://example.com.evil.net/x" in crawler.external_links
+
+
+# --- #33: SSRF revalidated on every redirect hop ---
+
+@responses.activate
+def test_redirect_to_loopback_is_refused():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.GET, "https://example.com", status=302,
+                  headers={"Location": "http://127.0.0.1:8080/admin"})
+    loopback = responses.add(responses.GET, "http://127.0.0.1:8080/admin",
+                             body="secret", status=200)
+    crawler.crawl()
+    assert loopback.call_count == 0
+    assert crawler.results[0].title == "Error"
+    assert crawler.results[0].status == 0
+
+
+@responses.activate
+def test_redirect_to_metadata_ip_refused_for_assets():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.GET, "https://example.com",
+                  body='<img src="/a.png">', status=200)
+    responses.add(responses.HEAD, "https://example.com/a.png", status=301,
+                  headers={"Location": "http://169.254.169.254/latest/meta-data"})
+    meta = responses.add(responses.HEAD, "http://169.254.169.254/latest/meta-data",
+                         status=200)
+    crawler.crawl(include_assets=True)
+    assert meta.call_count == 0
+    asset = [r for r in crawler.results if r.kind == "asset"][0]
+    assert asset.title == "Error"
+
+
+@responses.activate
+def test_redirect_to_private_ip_refused_for_external_links():
+    crawler = WebsiteCrawler("example.com", delay=0, domain_delay=0)
+    crawler.external_links = {"https://external.com/x"}
+    crawler.max_external_links = 10
+    responses.add(responses.HEAD, "https://external.com/x", status=307,
+                  headers={"Location": "http://10.0.0.5/internal"})
+    private = responses.add(responses.HEAD, "http://10.0.0.5/internal", status=200)
+    crawler._check_external_links()
+    assert private.call_count == 0
+    assert crawler.external_links_checked == [("https://external.com/x", 0)]
+
+
+@responses.activate
+def test_external_link_to_private_ip_refused_on_first_hop():
+    crawler = WebsiteCrawler("example.com", delay=0, domain_delay=0)
+    crawler.external_links = {"http://192.168.1.1/router"}
+    crawler.max_external_links = 10
+    router = responses.add(responses.HEAD, "http://192.168.1.1/router", status=200)
+    crawler._check_external_links()
+    assert router.call_count == 0
+    assert crawler.external_links_checked == [("http://192.168.1.1/router", 0)]
+
+
+@responses.activate
+def test_allow_private_permits_redirect_to_loopback():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True,
+                             allow_private=True)
+    responses.add(responses.GET, "https://example.com", status=302,
+                  headers={"Location": "http://127.0.0.1:8080/home"})
+    responses.add(responses.GET, "http://127.0.0.1:8080/home",
+                  body="<title>Home</title>", status=200)
+    crawler.crawl()
+    assert crawler.results[0].title == "Home"
+    assert crawler.results[0].status == 200
+
+
+@responses.activate
+def test_public_redirect_is_followed():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.GET, "https://example.com", status=301,
+                  headers={"Location": "/home"})
+    responses.add(responses.GET, "https://example.com/home",
+                  body="<title>Home</title>", status=200)
+    crawler.crawl()
+    assert crawler.results[0].title == "Home"
+
+
+@responses.activate
+def test_head_redirect_stays_head():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.HEAD, "https://example.com/a", status=303,
+                  headers={"Location": "/b"})
+    responses.add(responses.HEAD, "https://example.com/b", status=200)
+    assert crawler._fetch('HEAD', "https://example.com/a", 5).status_code == 200
+
+
+@responses.activate
+def test_redirect_loop_is_capped():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.GET, "https://example.com/loop", status=302,
+                  headers={"Location": "/loop"})
+    with pytest.raises(requests.TooManyRedirects):
+        crawler._fetch('GET', "https://example.com/loop", 5)
+
+
+def test_check_ssrf_rejects_url_without_host():
+    crawler = WebsiteCrawler("example.com")
+    with pytest.raises(URLProcessingError):
+        crawler._check_ssrf("http:///nohost")
