@@ -2,6 +2,7 @@
 
 import csv
 import ipaddress
+import re
 import socket
 from collections import deque
 from dataclasses import dataclass
@@ -17,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 # Page titles longer than this are truncated in results (#9)
 MAX_TITLE_LENGTH = 256
+
+# C0 control characters and DEL. urlparse strips only \t\r\n, so raw ESC
+# and friends in an href would otherwise reach stdout, logs and CSV (#34).
+CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
+
+
+def strip_control_chars(value: str) -> str:
+    """Remove C0 control characters and DEL from a string."""
+    return CONTROL_CHARS_RE.sub('', value)
 
 
 @dataclass
@@ -141,6 +151,7 @@ class WebsiteCrawler:
         Returns: (cleaned_url, is_internal)
         Raises: URLProcessingError if URL is invalid
         """
+        url = strip_control_chars(url) if url else url
         if not url:
             raise URLProcessingError("Empty URL")
 
@@ -383,15 +394,21 @@ class WebsiteCrawler:
         Uses HEAD (with a GET fallback on 405, body not downloaded) so a
         4 MB image costs a header exchange, not a transfer.
         """
+        # Validate outside the try, so an Error row always means the fetch
+        # failed, never that the URL was bad and never requested (#34).
         try:
             clean_url, is_internal = self.process_url(url)
-            if not is_internal or clean_url in self.visited_urls:
-                return
-            if not self._is_allowed_by_robots(clean_url):
-                logger.debug(f"Blocked by robots.txt: {clean_url}")
-                return
-            self.visited_urls.add(clean_url)
-            logger.debug(f"Recording asset {clean_url}")
+        except URLProcessingError as e:
+            logger.debug(f"Skipping invalid asset URL {url}: {e}")
+            return
+        if not is_internal or clean_url in self.visited_urls:
+            return
+        if not self._is_allowed_by_robots(clean_url):
+            logger.debug(f"Blocked by robots.txt: {clean_url}")
+            return
+        self.visited_urls.add(clean_url)
+        logger.debug(f"Recording asset {clean_url}")
+        try:
             resp = self._fetch('HEAD', clean_url, self.timeout)
             status = resp.status_code
             if status == 405:
@@ -400,8 +417,8 @@ class WebsiteCrawler:
                 resp.close()
             self.results.append(PageResult(clean_url, "", status, found_on, "asset"))
         except Exception as e:
-            logger.error(f"Error fetching asset {url}: {str(e)}")
-            self.results.append(PageResult(url, "Error", 0, found_on, "asset"))
+            logger.error(f"Error fetching asset {clean_url}: {str(e)}")
+            self.results.append(PageResult(clean_url, "Error", 0, found_on, "asset"))
         if self.delay > 0:
             time.sleep(self.delay)
 

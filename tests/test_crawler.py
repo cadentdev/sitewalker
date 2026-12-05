@@ -1488,3 +1488,46 @@ def test_check_ssrf_rejects_url_without_host():
     crawler = WebsiteCrawler("example.com")
     with pytest.raises(URLProcessingError):
         crawler._check_ssrf("http:///nohost")
+
+
+# --- #34: control characters and asset error attribution ---
+
+def test_process_url_strips_control_characters():
+    crawler = WebsiteCrawler("example.com")
+    url, is_internal = crawler.process_url("https://example.com/a\x1b[31mb\x00c\x7f")
+    assert url == "https://example.com/a[31mbc"
+    assert is_internal is True
+
+
+def test_process_url_only_control_characters_is_empty():
+    crawler = WebsiteCrawler("example.com")
+    with pytest.raises(URLProcessingError, match="Empty URL"):
+        crawler.process_url("\x1b\x00")
+
+
+@responses.activate
+def test_control_characters_never_reach_results(tmp_path):
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.GET, "https://example.com",
+                  body='<a href="/x\x1b[31mred\x07y">x</a>', status=200)
+    responses.add(responses.GET, "https://example.com/x[31mredy", status=404)
+    crawler.crawl(recursive=True)
+    assert all(not any(ord(c) < 32 for c in r.url) for r in crawler.results)
+    assert "https://example.com/x[31mredy" in [r.url for r in crawler.results]
+
+
+def test_invalid_asset_url_records_no_error_row():
+    crawler = WebsiteCrawler("example.com", delay=0)
+    crawler._record_asset("not a url", "https://example.com")
+    assert crawler.results == []
+    assert crawler.visited_urls == set()
+
+
+@responses.activate
+def test_asset_error_row_uses_clean_url():
+    crawler = WebsiteCrawler("example.com", delay=0, ignore_robots=True)
+    responses.add(responses.HEAD, "https://example.com/dead.gif",
+                  body=requests.ConnectionError("refused"))
+    crawler._record_asset("https://example.com/dead.gif?v=2#x", "https://example.com")
+    assert crawler.results == [PageResult(
+        "https://example.com/dead.gif", "Error", 0, "https://example.com", "asset")]
